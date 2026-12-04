@@ -505,7 +505,7 @@ PlasmoidItem {
 
     readonly property bool cancellable: TimerLogic.canCancelSession(isBreak(), breakOvertime, timer.running, sessionPaused)
 
-    function cancelSession() {
+    function discardSession() {
         if (!cancellable)
             return;
         claimStartup();
@@ -966,7 +966,7 @@ PlasmoidItem {
             text: i18n("Discard Session")
             icon.name: "dialog-cancel"
             visible: root.cancellable
-            onTriggered: cancelSession()
+            onTriggered: discardSession()
         },
         PlasmaCore.Action {
             // The property is isSeparator, not separator; the latter silently

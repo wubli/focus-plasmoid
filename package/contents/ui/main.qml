@@ -963,7 +963,7 @@ PlasmoidItem {
             onTriggered: endForToday()
         },
         PlasmaCore.Action {
-            text: i18n("Cancel")
+            text: i18n("Discard Session")
             icon.name: "dialog-cancel"
             visible: root.cancellable
             onTriggered: cancelSession()
@@ -1725,7 +1725,7 @@ PlasmoidItem {
 
         RowLayout {
             id: buttonsRow
-            spacing: 8
+            spacing: 10
             height: Kirigami.Units.gridUnit * 2
             visible: !root.focusMode
                      && (!plasmoid.configuration.show_buttons_on_hover || fullRepMouse.hovered)
@@ -1766,13 +1766,6 @@ PlasmoidItem {
                 text: (isBreak() || breakOvertime) ? i18n("&End for today") : i18n("St&op")
                 icon.name: "media-playback-stop"
                 onClicked: endForToday()
-            }
-
-            PlasmaComponents.Button {
-                text: i18n("&Cancel")
-                icon.name: "dialog-cancel"
-                visible: root.cancellable
-                onClicked: cancelSession()
             }
         }
 

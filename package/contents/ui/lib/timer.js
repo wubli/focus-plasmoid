@@ -80,7 +80,7 @@ function elapsedSeconds(initialSeconds, counterSeconds, countingUp) {
     return Math.max(0, initialSeconds - counterSeconds);
 }
 
-function canCancelSession(onBreak, overrunning, running, paused) {
+function canDiscardSession(onBreak, overrunning, running, paused) {
     if (onBreak || overrunning)
         return false;
     return running || paused;

@@ -503,10 +503,10 @@ PlasmoidItem {
         interruptSession();
     }
 
-    readonly property bool cancellable: TimerLogic.canCancelSession(isBreak(), breakOvertime, timer.running, sessionPaused)
+    readonly property bool discardable: TimerLogic.canDiscardSession(isBreak(), breakOvertime, timer.running, sessionPaused)
 
     function discardSession() {
-        if (!cancellable)
+        if (!discardable)
             return;
         claimStartup();
         doNotDisturbDisable();
@@ -965,7 +965,7 @@ PlasmoidItem {
         PlasmaCore.Action {
             text: i18n("Discard Session")
             icon.name: "dialog-cancel"
-            visible: root.cancellable
+            visible: root.discardable
             onTriggered: discardSession()
         },
         PlasmaCore.Action {

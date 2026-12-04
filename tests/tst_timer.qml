@@ -289,7 +289,7 @@ TestCase {
         compare(TimerLogic.formatCounter(1500), "25:00");
     }
 
-    function test_canCancelSession_data() {
+    function test_canDiscardSession_data() {
         return [
             { tag: "focus counting", onBreak: false, overrunning: false, running: true, paused: false, expected: true },
             { tag: "focus paused part-way", onBreak: false, overrunning: false, running: false, paused: true, expected: true },
@@ -300,8 +300,8 @@ TestCase {
         ];
     }
 
-    function test_canCancelSession(data) {
-        compare(TimerLogic.canCancelSession(data.onBreak, data.overrunning, data.running, data.paused), data.expected);
+    function test_canDiscardSession(data) {
+        compare(TimerLogic.canDiscardSession(data.onBreak, data.overrunning, data.running, data.paused), data.expected);
     }
 
     function test_isTimeGap() {

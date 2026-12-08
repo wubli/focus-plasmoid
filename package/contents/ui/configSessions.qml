@@ -15,6 +15,8 @@ KCMUtils.SimpleKCM {
     property alias cfg_timer_auto_pause_enabled: timer_auto_pause_enabled.checked
     property alias cfg_min_session_minutes: min_session_minutes.value
     property alias cfg_workday_hours: workday_hours.value
+    property alias cfg_history_sync_url: history_sync_url.text
+    property alias cfg_history_sync_token: history_sync_token.text
 
     ColumnLayout {
         spacing: 0
@@ -113,6 +115,40 @@ KCMUtils.SimpleKCM {
 
             FormCard.FormSectionText {
                 text: i18n("Used on the Stats page, to say how much of a working day the timer accounted for.")
+            }
+        }
+
+        FormCard.FormHeader {
+            title: i18n("Sync between computers")
+        }
+
+        // Opt-in: both fields are empty by default, and an empty address turns sync off.
+        // The token is masked (FormPasswordFieldDelegate) and only revealed on request.
+        FormCard.FormCard {
+            FormCard.FormSectionText {
+                text: i18n("Shares your finished sessions, including task names, with your other computers through your own server. The running timer is not synced. Leave the address empty to keep everything on this computer.")
+            }
+
+            FormCard.FormDelegateSeparator {}
+
+            FormCard.FormTextFieldDelegate {
+                id: history_sync_url
+
+                label: i18n("Server address")
+                placeholderText: "https://…/v1/history"
+                inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+            }
+
+            FormCard.FormDelegateSeparator {}
+
+            FormCard.FormPasswordFieldDelegate {
+                id: history_sync_token
+
+                label: i18n("Access token")
+            }
+
+            FormCard.FormSectionText {
+                text: i18n("Copy both values from your sync server's setup. The address must be the full HTTPS link ending in /v1/history. The token is kept in this widget's settings on this computer.")
             }
         }
     }

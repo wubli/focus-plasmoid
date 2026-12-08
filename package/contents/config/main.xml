@@ -262,6 +262,21 @@
         <entry name="session_history" type="String">
             <default></default>
         </entry>
+        <!-- Both values must be set before completed history can leave this machine. -->
+        <entry name="history_sync_url" type="String">
+            <default></default>
+        </entry>
+        <entry name="history_sync_token" type="String">
+            <default></default>
+        </entry>
+        <!-- Last history acknowledged by both ends, scoped to this sync endpoint. -->
+        <entry name="history_sync_base" type="String">
+            <default></default>
+        </entry>
+        <!-- Raw local snapshots preserved before conflicting panel histories are joined. -->
+        <entry name="history_sync_join_backup" type="String">
+            <default></default>
+        </entry>
         <!-- What the current session is for, shown on the dial and recorded with
              each finished session. -->
         <entry name="task_label" type="String">

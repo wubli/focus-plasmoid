@@ -82,6 +82,10 @@ earned from it, at a configurable divisor (a fifth by default).
 **A panel that stays out of the way.** Three indicator styles — the tomato frame, a thin
 ring, or a filled wedge — with the countdown beside the icon, instead of it while a session
 runs, or not at all. Optional bold digits, a custom font, and a flash when a session ends.
+Put Fokus on more than one panel in the same Plasma session to see and control the same
+timer and statistics from either panel. Sounds, notifications, and scripts run only once.
+The first panel widget loaded supplies the timer and notification settings; appearance
+settings still apply independently to each panel.
 
 **Break overlay.** Covers every screen and stays put across virtual desktops, with an
 optional blur, adjustable background opacity, and its own light or dark palette regardless
@@ -98,6 +102,19 @@ sessions recorded against its name keep that name.
 task's colour, breaks dimmed, gaps left as gaps. Longer periods as bars of time, focus and
 break stacked, with a reference line at your working day. Underneath: focus, breaks and
 idle, how much of the working day the timer accounted for, and the split by task.
+
+**Sync completed stats between computers.** Set up a private [Cloudflare Worker](worker/)
+and enter its HTTPS history URL and sync token in **Configure Fokus → Sessions** on
+each widget that can own the timer. Leave either field blank to disable sync on that
+widget. Sync needs `python3` on each computer; Fokus works offline and retries in the
+background. The Worker receives
+completed sessions and their task labels over HTTPS; the running timer, task list, and
+settings stay on the computer. History isn't encrypted end to end, and the token is
+stored in the widget's local settings. Use a dedicated token, not a Cloudflare API key.
+Fokus applies its normal 30-day history window when syncing; the last uploaded copy
+may remain on the server if both computers stop syncing.
+If a panel's old history conflicts when it joins, Fokus keeps a local backup under
+`history_sync_join_backup` in that panel's configuration and shows a notification.
 
 **Notifications and sound.** Focus start, focus end, break start and break end are four
 separate events, each with its own notification toggle, sound toggle and sound file, plus
@@ -117,7 +134,8 @@ downtime subtracted, since what is stored is the deadline rather than the time l
 | `make uninstall` | remove the applet |
 | `make lint` | run `qmllint` over the QML sources |
 | `make test` | run the `tests/` suite with `qmltestrunner` |
-| `make check` | `lint` + `test` |
+| `make test-sync-transport` | test the sync helper, including local HTTPS when OpenSSL is installed |
+| `make check` | lint, config and theme audits, QML tests, and sync transport tests |
 | `make package` | build `fokus_v<version>.plasmoid` for upload |
 
 `make package` takes the version from `package/metadata.json`, so the archive

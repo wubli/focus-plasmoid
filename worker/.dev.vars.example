@@ -1,0 +1,4 @@
+# Copy to .dev.vars (gitignored) for `npm run dev` only. Generate a fresh local value:
+#   openssl rand -base64 32
+# Do not reuse the deployed token here.
+FOKUS_SYNC_TOKEN=

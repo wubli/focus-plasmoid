@@ -1,0 +1,39 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "fokus-sync",
+  "main": "src/index.ts",
+  // New Worker: the date it was written. Advance deliberately, re-running `npm test`.
+  "compatibility_date": "2026-12-08",
+  // Wrangler's own usage telemetry: off for this project, whatever the user default is.
+  "send_metrics": false,
+
+  // Served only on the account's workers.dev hostname, over HTTPS (the Worker refuses
+  // plain http itself as well). Preview URLs would be a second public hostname for the
+  // same token-protected endpoint and the same stored history; nothing here needs them.
+  "workers_dev": true,
+  "preview_urls": false,
+
+  // One SQLite-backed Durable Object holds the one history. See src/store.ts.
+  "durable_objects": {
+    "bindings": [{ "name": "HISTORY_STORE", "class_name": "HistoryStore" }]
+  },
+  "exports": {
+    "HistoryStore": { "type": "durable-object", "storage": "sqlite" }
+  },
+
+  // The bearer token. Set with `wrangler secret put FOKUS_SYNC_TOKEN`, never here; with
+  // this declared, `wrangler deploy` refuses to deploy a Worker that lacks it. The Worker
+  // also refuses every request while it is missing or short (fails closed).
+  "secrets": { "required": ["FOKUS_SYNC_TOKEN"] },
+
+  // Logs on, but only what the code itself writes: a fixed event name and an error class
+  // for unexpected failures, never a header, body, entry or task title. Invocation logs
+  // are off because they record each request's URL and metadata, and traces are off
+  // because their spans capture request details too; for a single-user endpoint whose
+  // payload is a personal activity log, recording less is the point.
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false, "head_sampling_rate": 1 },
+    "traces": { "enabled": false }
+  }
+}

@@ -1,6 +1,7 @@
 ﻿import "./lib"
 import "./lib/tasks.js" as Tasks
 import "./lib/timer.js" as TimerLogic
+import "./lib/FocusHub.js" as FocusHub
 import QtQml
 import QtQuick
 import QtQuick.Controls as QQC2
@@ -38,14 +39,16 @@ PlasmoidItem {
     property string sessionBtnIconSource: "media-playback-start"
     property string statusText: i18n("focus")
     property date previousTime: new Date()
-    property int numberOfSessions: plasmoid.configuration.number_of_sessions
+    // A follower shows the primary's cycle, so its dots and captions match the timer that
+    // is actually running rather than this copy's own settings. See FocusHub.js.
+    property int numberOfSessions: hubFollower ? mirroredSessions : plasmoid.configuration.number_of_sessions
     readonly property string inhibitCmd: "kde-inhibit --notifications sleep 99999"
     // Every MPRIS player on the session bus is told to pause; one that is not playing
     // ignores it, so there is nothing to check first. dbus-send rather than the
     // private Plasma MPRIS module, which has no stable API. KDE Connect players are
     // somebody's phone, not this desk, and are left alone.
     readonly property string pauseMediaCmd: "for p in $(dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -o 'org\\.mpris\\.MediaPlayer2\\.[^\"]*' | grep -v '\\.kdeconnect\\.'); do dbus-send --session --type=method_call --dest=\"$p\" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player.Pause; done"
-    readonly property bool flowmodoroModeEnabled: plasmoid.configuration.flowmodoro_mode_enabled // to update counter seconds when flowmode is enabled
+    readonly property bool flowmodoroModeEnabled: hubFollower ? mirroredFlowmodoro : plasmoid.configuration.flowmodoro_mode_enabled // to update counter seconds when flowmode is enabled
     readonly property int focusTime: plasmoid.configuration.focus_time
 
     // The countdown crossing a second boundary is the only trigger for the
@@ -62,11 +65,25 @@ PlasmoidItem {
         playSound(plasmoid.configuration.timer_tick_sfx_filepath, TimerLogic.tickVolume(counterSeconds, tickingSeconds));
     }
 
+    // Only the primary's own settings reset the shared timer. A follower's mode follows the
+    // primary's, so its value changes whenever the primary's does - and stopping on that
+    // would echo every mode switch back as a second stop. Adopting the mode a checkpoint was
+    // saved under - at a promotion or a cold start - is not the user changing anything
+    // either, and must not stop the session it is about to restore.
     onFlowmodoroModeEnabledChanged: {
-        stop();
+        if (!hubFollower && !adoptingCheckpoint)
+            stop();
     }
     onFocusTimeChanged: {
-        stop();
+        if (!hubFollower && !adoptingCheckpoint)
+            stop();
+    }
+    // The count does not reset the timer, but it is part of the checkpoint, so a change is
+    // written down at once rather than at the next transition or keepalive - a restart in
+    // between would otherwise restore the session under the count it had before.
+    onNumberOfSessionsChanged: {
+        if (!hubFollower)
+            saveSession();
     }
 
     function setInitialSeconds() {
@@ -79,6 +96,8 @@ PlasmoidItem {
     }
 
     function shiftCounter(seconds) {
+        if (forwardToPrimary("shiftCounter", [seconds]))
+            return;
         if (counterSeconds + seconds > 0) {
             counterMilliseconds += seconds * 1000;
             initialSeconds += seconds;
@@ -112,7 +131,17 @@ PlasmoidItem {
 
     readonly property real soundVolume: plasmoid.configuration.sound_volume / 100
 
+    // Every side effect below - sound, notification, script, inhibitor, media pause - asks
+    // this first. See FocusHub.mayRunSideEffects(): not while the widget is still loading,
+    // where the config handlers' stop() used to run the stop script once per widget, and
+    // never on a follower.
+    function sideEffectsAllowed() {
+        return FocusHub.mayRunSideEffects(constructed, hubFollower);
+    }
+
     function playSound(path, factor) {
+        if (!sideEffectsAllowed())
+            return;
         if (path)
             sfx.play(path, soundVolume * (factor === undefined ? 1 : factor));
     }
@@ -140,6 +169,8 @@ PlasmoidItem {
     // The popup and the sound are independent: either, both or neither. Previously
     // the sound rode along inside the notification, so it could not play alone.
     function announce(breakEvent, atEnd, summary, actionLabel, action) {
+        if (!sideEffectsAllowed())
+            return;
         if (wantsNotification(breakEvent, atEnd)) {
             afterInhibitorReleased(function() {
                 notificationManager.notify(summary, actionLabel, action);
@@ -169,7 +200,7 @@ PlasmoidItem {
     function getToolTipText() {
         if (breakOvertime)
             return i18n("Break ended %1 ago.", TimerLogic.formatCounter(-counterSeconds)) + "\n" + doneTodayText();
-        if (!timer.running)
+        if (!timerRunning)
             return doneTodayText();
         if (flowmodoroModeEnabled)
             return isBreak() ? i18n("Flow break, %1 left", timeText) : i18n("Flow, %1 so far", timeText);
@@ -185,6 +216,8 @@ PlasmoidItem {
     // The primary action, shared by the popup button and the compact
     // middle-click. During a break overrun it means "I am done, start focus".
     function toggleSession() {
+        if (forwardToPrimary("toggleSession"))
+            return;
         if (breakOvertime)
             finishBreak();
         else if (!timer.running)
@@ -195,6 +228,9 @@ PlasmoidItem {
             pause();
     }
 
+    // start(), pause(), end(), stop() and the other transitions below are reached only
+    // through the forwarded entry points or the primary's own timer, never on a follower;
+    // the side effects they call refuse a follower as well, as a second line.
     function start() {
         claimStartup();
         announce(isBreak(), false, stateHeadline());
@@ -292,6 +328,8 @@ PlasmoidItem {
     }
 
     function skip() {
+        if (forwardToPrimary("skip"))
+            return;
         claimStartup();
         // A flow session counts up and never reaches zero, so skipping out of it
         // is the only point its length is known. It has no planned length.
@@ -319,6 +357,8 @@ PlasmoidItem {
     }
 
     function postpone() {
+        if (forwardToPrimary("postpone"))
+            return;
         claimStartup();
         breakOvertime = false;
         prevState();
@@ -374,11 +414,11 @@ PlasmoidItem {
         // built, and that stop() would otherwise save a fresh, stopped session over
         // the one being restored - which is exactly the state this feature exists to
         // keep.
-        if (!sessionReady)
+        if (!sessionReady || hubFollower)
             return;
         var now = new Date().getTime();
         var countingUp = flowmodoroModeEnabled && !isBreak();
-        plasmoid.configuration.session_state = TimerLogic.serializeSession({
+        var json = TimerLogic.serializeSession({
             "stateVal": stateVal,
             "initialSeconds": initialSeconds,
             "running": timer.running,
@@ -393,8 +433,15 @@ PlasmoidItem {
             "savedAt": now,
             // Which boot this belongs to, so the restore can refuse a session the
             // machine was rebooted out of. See sessionIsStale().
-            "bootId": bootId
+            "bootId": bootId,
+            // The settings the session runs under, so whoever restores it - this copy after a
+            // restart, or another one taking over - reads stateVal the same way.
+            "flowmodoro": flowmodoroModeEnabled,
+            "sessions": numberOfSessions
         });
+        plasmoid.configuration.session_state = json;
+        // The checkpoint a follower keeps, and the one it resumes from if this copy goes.
+        publishShared({ "session": json });
     }
 
     // Returns whether a RUNNING session was picked up, so the caller knows not to autostart
@@ -500,12 +547,16 @@ PlasmoidItem {
     // A thin wrapper on purpose: the two buttons that call it read as what they do, and
     // stop() alone - which is what they used to call - would have dropped the flow.
     function endForToday() {
+        if (forwardToPrimary("endForToday"))
+            return;
         interruptSession();
     }
 
-    readonly property bool discardable: TimerLogic.canDiscardSession(isBreak(), breakOvertime, timer.running, sessionPaused)
+    readonly property bool discardable: TimerLogic.canDiscardSession(isBreak(), breakOvertime, timerRunning, sessionPaused)
 
     function discardSession() {
+        if (forwardToPrimary("discardSession"))
+            return;
         if (!discardable)
             return;
         claimStartup();
@@ -521,6 +572,12 @@ PlasmoidItem {
     }
 
     function setTime() {
+        // A follower's countdown is the primary's, published; advancing it here as well
+        // would end the session twice.
+        if (hubFollower) {
+            timer.stop();
+            return;
+        }
         var currentTime = new Date();
         var timeDiff = currentTime.getTime() - previousTime.getTime();
         previousTime = currentTime;
@@ -543,7 +600,7 @@ PlasmoidItem {
     }
 
     function doNotDisturbEnable() {
-        if (!plasmoid.configuration.do_not_disturb_enabled)
+        if (!sideEffectsAllowed() || !plasmoid.configuration.do_not_disturb_enabled)
             return;
         // A new inhibitor keeps Inhibited true, so nothing queued would be let through.
         inhibitorReleased();
@@ -551,7 +608,7 @@ PlasmoidItem {
     }
 
     function pauseMedia() {
-        if (plasmoid.configuration.break_pause_media_enabled)
+        if (sideEffectsAllowed() && plasmoid.configuration.break_pause_media_enabled)
             executable.exec(pauseMediaCmd);
     }
 
@@ -618,7 +675,7 @@ PlasmoidItem {
     property int endPulse: 0
 
     function pulseOnEnd() {
-        if (plasmoid.configuration.flash_on_end)
+        if (!hubFollower && plasmoid.configuration.flash_on_end)
             endPulse++;
     }
 
@@ -655,6 +712,8 @@ PlasmoidItem {
     // that ran under the old task as a finished session, then starts counting the
     // new one from here - the session itself keeps running.
     function setTask(title) {
+        if (forwardToPrimary("setTask", [title]))
+            return;
         if (title === plasmoid.configuration.task_label)
             return;
         // Breaks are not filed against a task, and a session that has not started
@@ -669,13 +728,16 @@ PlasmoidItem {
             if (segment > 0 && recordSession(currentKind(), segment, segment, plasmoid.configuration.task_label))
                 taskSegmentStartSeconds = elapsed;
         }
-        plasmoid.configuration.task_label = title;
+        storeTaskLabel(title);
         saveSession();
     }
 
     // Returns whether the stretch was recorded, so a task switch knows whether the
     // time has been accounted for or still needs carrying.
     function recordSession(kind, plannedSeconds, actualSeconds, task) {
+        // History has one writer: the primary.
+        if (hubFollower)
+            return false;
         // A focus stretch shorter than the configured minimum is not recorded, so the
         // totals and the per-task breakdown are not littered with two-minute fragments.
         if (!TimerLogic.countsAsSession(kind, actualSeconds, plasmoid.configuration.min_session_minutes * 60))
@@ -683,9 +745,35 @@ PlasmoidItem {
         var now = new Date();
         var entry = TimerLogic.makeEntry(kind, plannedSeconds, actualSeconds, now,
                                          task === undefined ? plasmoid.configuration.task_label : task);
-        plasmoid.configuration.session_history = TimerLogic.appendHistory(plasmoid.configuration.session_history, entry, now);
-        historyRevision++;
+        storeHistory(TimerLogic.appendHistory(plasmoid.configuration.session_history, entry, now));
         return true;
+    }
+
+    // The one write path for the shared records. On the primary each write is published,
+    // so every follower keeps the same copy in its own configuration; a follower writes
+    // here only what it is sent (hubReceive), and never publishes.
+    //
+    // Published before historyRevision moves: the revision handler tells history sync,
+    // which reads the hub's copy (FocusHub.snapshot()), and bumped first it read the old
+    // one, took the change for its own last commit and sent nothing until the next poll.
+    function storeHistory(json) {
+        if (plasmoid.configuration.session_history !== json)
+            plasmoid.configuration.session_history = json;
+        publishShared({ "history": json });
+        historyRevision++;
+    }
+
+    function storeTaskList(json) {
+        if (plasmoid.configuration.task_list !== json)
+            plasmoid.configuration.task_list = json;
+        taskListRevision++;
+        publishShared({ "tasks": json });
+    }
+
+    function storeTaskLabel(title) {
+        if (plasmoid.configuration.task_label !== title)
+            plasmoid.configuration.task_label = title;
+        publishShared({ "taskLabel": title });
     }
 
     // Todo list, read through the same revision trick as history.
@@ -709,15 +797,20 @@ PlasmoidItem {
         return choices;
     }
 
+    // The task list as a whole, from the Tasks page. A follower sends its edited list on,
+    // so an edit made on either panel lands in the one list both show.
     function writeTaskList(json) {
-        plasmoid.configuration.task_list = json;
-        taskListRevision++;
+        if (forwardToPrimary("writeTaskList", [json]))
+            return;
+        storeTaskList(json);
     }
 
     // Renaming carries the recorded sessions with it, because history names its task
     // by title rather than by id: without the rewrite, a rename would leave every past
     // session under the old name and split one task's work in two on the stats page.
     function renameTask(id, newTitle) {
+        if (forwardToPrimary("renameTask", [id, newTitle]))
+            return;
         var title = ("" + newTitle).trim();
         if (!title)
             return;
@@ -729,16 +822,14 @@ PlasmoidItem {
         if (oldTitle === title)
             return;
 
-        writeTaskList(Tasks.renameTask(plasmoid.configuration.task_list, id, title));
-        plasmoid.configuration.session_history =
-            TimerLogic.renameTaskInHistory(plasmoid.configuration.session_history, oldTitle, title);
-        historyRevision++;
+        storeTaskList(Tasks.renameTask(plasmoid.configuration.task_list, id, title));
+        storeHistory(TimerLogic.renameTaskInHistory(plasmoid.configuration.session_history, oldTitle, title));
 
         // Deliberately not setTask(): that closes the current stretch and records a
         // session, which is right for switching task and wrong for renaming one. The
         // session carries on untouched under its new name.
         if (plasmoid.configuration.task_label === oldTitle)
-            plasmoid.configuration.task_label = title;
+            storeTaskLabel(title);
     }
 
     // The kind of the session that is finishing right now, before nextState().
@@ -750,7 +841,7 @@ PlasmoidItem {
     // full session length, pause() leaves it where it was. A flow counts up, so
     // for it any progress at all means paused.
     readonly property bool sessionPaused: {
-        if (timer.running || breakOvertime)
+        if (timerRunning || breakOvertime)
             return false;
         return initialSeconds > 0 ? counterSeconds < initialSeconds : counterSeconds > 0;
     }
@@ -829,7 +920,7 @@ PlasmoidItem {
     // Nothing to fill: a flow counts up with no target, and an overrunning break has
     // already spent its length, which the fraction reports as an empty ring. Both are
     // still actively running, so the ring sweeps instead of sitting at 0 or 100%.
-    readonly property bool progressIndeterminate: timer.running
+    readonly property bool progressIndeterminate: timerRunning
         && ((flowmodoroModeEnabled && !isBreak()) || breakOvertime)
 
     function getCircleColor() {
@@ -901,6 +992,8 @@ PlasmoidItem {
     }
 
     function runScript(path) {
+        if (!sideEffectsAllowed())
+            return;
         afterInhibitorReleased(function() {
             executable.exec(["sh", path]);
         });
@@ -916,9 +1009,20 @@ PlasmoidItem {
 
     // Which of the shared presets the configured durations amount to, or
     // presetCount() for a custom set. Same derivation the config page uses.
-    readonly property int currentPreset: TimerLogic.matchPreset(plasmoid.configuration.focus_time, plasmoid.configuration.short_break_time, plasmoid.configuration.long_break_time)
+    // A follower shows the primary's, since those are the durations the shared timer runs.
+    readonly property int currentPreset: hubFollower ? mirroredPreset : TimerLogic.matchPreset(plasmoid.configuration.focus_time, plasmoid.configuration.short_break_time, plasmoid.configuration.long_break_time)
+
+    // The menu's mode switch. Writes the primary's setting, wherever it was clicked: the
+    // primary's settings are the ones the shared timer runs on.
+    function setFlowmodoro(enabled) {
+        if (forwardToPrimary("setFlowmodoro", [enabled === true]))
+            return;
+        plasmoid.configuration.flowmodoro_mode_enabled = enabled === true;
+    }
 
     function applyPreset(index) {
+        if (forwardToPrimary("applyPreset", [index]))
+            return;
         var preset = TimerLogic.presetAt(index);
         plasmoid.configuration.focus_time = preset.focus;
         plasmoid.configuration.short_break_time = preset.shortBreak;
@@ -979,13 +1083,13 @@ PlasmoidItem {
             text: i18n("Pomodoro")
             checkable: true
             checked: !flowmodoroModeEnabled
-            onTriggered: plasmoid.configuration.flowmodoro_mode_enabled = false
+            onTriggered: setFlowmodoro(false)
         },
         PlasmaCore.Action {
             text: i18n("Flowmodoro")
             checkable: true
             checked: flowmodoroModeEnabled
-            onTriggered: plasmoid.configuration.flowmodoro_mode_enabled = true
+            onTriggered: setFlowmodoro(true)
         },
         PlasmaCore.Action {
             isSeparator: true
@@ -1075,7 +1179,26 @@ PlasmoidItem {
     function beginStartup() {
         if (startupDone || !startupDelayed || !bootIdSettled)
             return;
+        // Chosen as the primary before this point: the promotion waited for these same gates
+        // and runs now, as a handoff - never as the cold start below, whose autostart would
+        // start a session over the one being taken over. takeOver() marks startup done.
+        if (hubFollower && FocusHub.isPrimary(hubId)) {
+            takeOver();
+            return;
+        }
         startupDone = true;
+        // Off the startup path, now that it is over: see preserveJoinedHistory().
+        reportJoinWarning();
+        // A follower restores nothing and autostarts nothing: the session is the primary's,
+        // and doing either here would run a second timer beside it. sessionReady stays
+        // false, so it never saves either.
+        if (hubFollower)
+            return;
+        // The first copy to load after a restart is not necessarily the one that saved the
+        // session, so its settings may not be the ones the session ran under: those travel
+        // in the checkpoint and are taken on first. A legacy checkpoint, or one with nothing
+        // in progress, changes nothing here, and the restore below is what it always was.
+        adoptCheckpointSettings(null, plasmoid.configuration.session_state);
         // A picked-up session wins over autostart: replacing it with a fresh one
         // would be exactly the loss this is meant to prevent.
         var resumed = restoreSession();
@@ -1123,6 +1246,36 @@ PlasmoidItem {
         Qt.callLater(function() {
             root.paletteReady = true;
         });
+        // Joins the other copies in this plasmashell, if there are any. Registering only
+        // reads this copy's configuration and records it with the hub; the first copy is the
+        // primary and goes on to start up as a lone widget always has. A later one becomes a
+        // follower, and is handed the shared record straight away.
+        hubId = FocusHub.register(root, {
+            "history": plasmoid.configuration.session_history,
+            "tasks": plasmoid.configuration.task_list,
+            "taskLabel": plasmoid.configuration.task_label,
+            "session": plasmoid.configuration.session_state,
+            // Held in memory by the hub only to match copies configured for the same sync;
+            // see "the history sync baseline" in FocusHub.js.
+            "syncEndpoint": plasmoid.configuration.history_sync_url,
+            "syncToken": plasmoid.configuration.history_sync_token,
+            "syncBase": plasmoid.configuration.history_sync_base
+        }, Date.now());
+        hubFollower = !FocusHub.isPrimary(hubId);
+        if (hubFollower) {
+            // Before sync() hands this copy the shared history: if some of its own could not
+            // be merged, it is backed up first (or held). See preserveJoinedHistory().
+            if (FocusHub.takeJoinConflict(hubId))
+                preserveJoinedHistory();
+            FocusHub.sync(hubId);
+            // A primary that was alone published no view - nobody was listening - so the
+            // one the hub holds may be missing or old. An idle timer would not publish
+            // again until something changed, so ask for the current one.
+            FocusHub.send(hubId, "publishView", []);
+        }
+        // Only now, with the role known: from here a transition is a real one and may run
+        // its side effects (sideEffectsAllowed()). Before this, the config handlers' stop()
+        // only resets the state.
         constructed = true;
         executable.exec(bootIdCmd, function(cmd, exitCode, exitStatus, stdout) {
             if (exitCode === 0)
@@ -1136,9 +1289,482 @@ PlasmoidItem {
 
     // Removing the applet mid-session would otherwise leave the kde-inhibit child
     // holding notifications suppressed: nothing else on this path releases it.
+    //
+    // The save also hands the latest checkpoint to the followers, so the one promoted when
+    // this copy unregisters resumes from the moment it went rather than the last minute.
     Component.onDestruction: {
         saveSession();
         doNotDisturbDisable();
+        promoteTimer.stop();
+        // Before unregistering: an answer arriving after this copy has left the hub must
+        // not be written anywhere.
+        historySync.shutdown();
+        if (hubId >= 0)
+            FocusHub.unregister(hubId);
+        hubId = -1;
+    }
+
+    // --- one timer across copies ---------------------------------------------------
+    //
+    // See FocusHub.js. Every copy of the widget in this plasmashell registers there; one is
+    // the primary and runs the timer, the rest are followers that show it and send their
+    // actions on. With a single copy nothing below changes anything: it is the primary,
+    // nobody is listening, and every forward falls through to the local call.
+    property int hubId: -1
+    // False for the primary and a lone widget, which is why every guard reads this rather
+    // than asking whether this copy is the primary: a copy that never registered behaves
+    // exactly as Fokus always did.
+    property bool hubFollower: false
+    // Set while a promotion or a cold start writes the settings a checkpoint was saved
+    // under, or drops the mirror, so the config handlers do not read that as the user
+    // changing the mode. See adoptCheckpointSettings().
+    property bool adoptingCheckpoint: false
+    property var hubQueued: []
+
+    // What a follower shows in place of its own settings and its idle timer.
+    property bool mirroredRunning: false
+    property bool mirroredFlowmodoro: false
+    property int mirroredSessions: 1
+    property int mirroredPreset: 0
+    property int mirroredPulse: -1
+
+    // Whether the shared timer is running. The local Timer runs on the primary only, so
+    // everything that draws the state reads this; what must stay the primary's alone - the
+    // ticking sound, the reminders, the overlay, the keepalive - keeps reading timer.running.
+    readonly property bool timerRunning: hubFollower ? mirroredRunning : timer.running
+
+    // Returns true when this copy is a follower, in which case the primary has been asked
+    // to do it and the caller must not. A follower never acts locally, even if the primary
+    // could not be reached: a second timer is worse than a click that did nothing.
+    function forwardToPrimary(name, args) {
+        if (!hubFollower)
+            return false;
+        // Already chosen as the primary, with the promotion still to run: there is nobody to
+        // send it to, so it waits with anything else that arrived in the meantime.
+        if (FocusHub.isPrimary(hubId))
+            hubQueued.push({ "name": name, "args": args || [] });
+        else
+            FocusHub.send(hubId, name, args || []);
+        return true;
+    }
+
+    function publishShared(fields) {
+        if (hubId >= 0 && !hubFollower)
+            FocusHub.publish(hubId, fields);
+    }
+
+    // Everything a follower draws. Published on a change of any part of it, coalesced so a
+    // transition that moves five properties sends one snapshot rather than five. The
+    // counter goes by the second, which is all the display shows.
+    readonly property string hubViewKey: [stateVal, initialSeconds, counterSeconds, timer.running,
+        breakOvertime, statusText, sessionBtnText, sessionBtnIconSource, taskSegmentStartSeconds,
+        endPulse, flowmodoroModeEnabled, numberOfSessions, currentPreset, Plasmoid.status].join("|")
+
+    onHubViewKeyChanged: {
+        if (hubId >= 0 && !hubFollower)
+            Qt.callLater(publishView);
+    }
+
+    function publishView() {
+        if (hubId < 0 || hubFollower || !FocusHub.hasListeners())
+            return;
+        FocusHub.publish(hubId, {
+            "view": {
+                "stateVal": stateVal,
+                "initialSeconds": initialSeconds,
+                "counterMs": counterMilliseconds,
+                "running": timer.running,
+                "breakOvertime": breakOvertime,
+                "statusText": statusText,
+                "sessionBtnText": sessionBtnText,
+                "sessionBtnIconSource": sessionBtnIconSource,
+                "taskSegmentStart": taskSegmentStartSeconds,
+                "endPulse": endPulse,
+                "flowmodoro": flowmodoroModeEnabled,
+                "sessions": numberOfSessions,
+                "preset": currentPreset,
+                "status": Plasmoid.status
+            }
+        });
+    }
+
+    // Shared data from the hub. Any copy takes history and tasks - the primary hears these
+    // when a newly registered copy's records are merged in - and writes them to its own
+    // configuration, so each copy holds the whole record. The session and the view are the
+    // primary's own, so only a follower applies them.
+    function hubReceive(fields) {
+        if (fields.history !== undefined) {
+            // Held: this copy's own history could not be backed up, so its configuration
+            // keeps it; the shared one is still shown (historyEntries) and counted.
+            if (plasmoid.configuration.session_history !== fields.history) {
+                // A different history from a primary that syncs under other credentials:
+                // this copy's baseline cannot account for it, so it goes before the history
+                // arrives. See FocusHub.mustForgetSyncBase().
+                if (hubFollower && FocusHub.mustForgetSyncBase(historySyncUrl, historySyncToken,
+                                                               plasmoid.configuration.history_sync_base))
+                    plasmoid.configuration.history_sync_base = "";
+                plasmoid.configuration.session_history = fields.history;
+            }
+            historyRevision++;
+        }
+        if (fields.tasks !== undefined) {
+            if (plasmoid.configuration.task_list !== fields.tasks)
+                plasmoid.configuration.task_list = fields.tasks;
+            taskListRevision++;
+        }
+        if (fields.taskLabel !== undefined && plasmoid.configuration.task_label !== fields.taskLabel)
+            plasmoid.configuration.task_label = fields.taskLabel;
+        // The primary too: a copy that registered later may hold a newer baseline.
+        if (fields.syncBase !== undefined)
+            adoptSyncBase();
+        if (!hubFollower)
+            return;
+        // Kept so that removing the primary, or a plasmashell restart that makes this copy
+        // the first, resumes the shared session rather than this copy's stale one.
+        if (fields.session !== undefined && plasmoid.configuration.session_state !== fields.session)
+            plasmoid.configuration.session_state = fields.session;
+        if (fields.view)
+            applyView(fields.view);
+    }
+
+    function applyView(view) {
+        mirroredFlowmodoro = view.flowmodoro === true;
+        mirroredSessions = view.sessions;
+        mirroredPreset = view.preset;
+        stateVal = view.stateVal;
+        initialSeconds = view.initialSeconds;
+        counterMilliseconds = view.counterMs;
+        breakOvertime = view.breakOvertime === true;
+        taskSegmentStartSeconds = view.taskSegmentStart;
+        statusText = view.statusText;
+        sessionBtnText = view.sessionBtnText;
+        sessionBtnIconSource = view.sessionBtnIconSource;
+        mirroredRunning = view.running === true;
+        Plasmoid.status = view.status;
+        // The pulse is a counter, so only a change after the first snapshot is a session
+        // ending; the primary's running total on joining is not.
+        if (mirroredPulse >= 0 && view.endPulse !== mirroredPulse)
+            endPulse++;
+        mirroredPulse = view.endPulse;
+    }
+
+    // Primary only: a follower's action. Held back while a promotion is still pending, or
+    // it would act on the idle timer the promotion is about to replace.
+    function hubCommand(name, args) {
+        if (hubFollower) {
+            hubQueued.push({ "name": name, "args": args || [] });
+            return;
+        }
+        runCommand(name, args || []);
+    }
+
+    function runCommand(name, args) {
+        switch (name) {
+        case "toggleSession":
+            toggleSession();
+            break;
+        case "skip":
+            skip();
+            break;
+        case "postpone":
+            postpone();
+            break;
+        case "endForToday":
+            endForToday();
+            break;
+        case "discardSession":
+            discardSession();
+            break;
+        case "setTask":
+            setTask(args[0]);
+            break;
+        case "writeTaskList":
+            writeTaskList(args[0]);
+            break;
+        case "renameTask":
+            renameTask(args[0], args[1]);
+            break;
+        case "shiftCounter":
+            shiftCounter(args[0]);
+            break;
+        case "setFlowmodoro":
+            setFlowmodoro(args[0]);
+            break;
+        case "applyPreset":
+            applyPreset(args[0]);
+            break;
+        case "publishView":
+            publishView();
+            break;
+        default:
+            console.warn("Fokus: unknown hub command " + name);
+        }
+    }
+
+    // The primary has gone. Deferred a pass: this is called from inside the old primary's
+    // destruction, and at a plasmashell shutdown this copy is about to be destroyed as well
+    // - starting a timer, taking the inhibitor and showing overlays from there is the kind
+    // of work #59 moved off the shell's own paths. If this copy goes first, its Timer goes
+    // with it and nothing runs.
+    function hubPromote() {
+        promoteTimer.restart();
+    }
+
+    Timer {
+        id: promoteTimer
+
+        interval: 0
+        repeat: false
+        onTriggered: root.takeOver()
+    }
+
+    function takeOver() {
+        if (!hubFollower || hubId < 0 || !FocusHub.isPrimary(hubId))
+            return;
+        // Promoted inside this copy's first 600 ms, or before its boot id is known: wait for
+        // the same gates a cold start waits for, still a follower, with anything clicked in
+        // the meantime queued (forwardToPrimary(), hubCommand()). beginStartup() comes back
+        // here once they pass. Restoring before then would stand on an unread boot id, and on
+        // the startup path #59 moved this work off.
+        if (!startupDone && (!startupDelayed || !bootIdSettled))
+            return;
+        // A handoff, so this copy's own startup - restore from its configuration, autostart -
+        // must never run after it.
+        startupDone = true;
+        // A primary has one history, the shared one, in its configuration as well.
+        var shared = FocusHub.snapshot();
+        // The hub's record is the record, empty fields included: this copy has been keeping
+        // it, and writing it again here only makes sure no value of its own from before it
+        // followed - an old task, an old session - survives into the primary it becomes.
+        hubReceive({
+            "history": shared.history,
+            "tasks": shared.tasks,
+            "taskLabel": shared.taskLabel,
+            "session": shared.session
+        });
+        adoptingCheckpoint = true;
+        // Adopted while this copy still shows the mirror, whose mode and count are the same
+        // values, so flowmodoroModeEnabled and numberOfSessions read the same before and after
+        // the switch below and the handlers have nothing to react to - and
+        // adoptingCheckpoint keeps them from stopping anything even if they did. Never stop()
+        // here: that is the session this is meant to keep.
+        var plan = adoptCheckpointSettings(shared.view, shared.session);
+        hubFollower = false;
+        mirroredRunning = false;
+        mirroredPulse = -1;
+        adoptingCheckpoint = false;
+        // Before the sync starts owning (historySyncOwner follows hubFollower, and its
+        // first attempt is a startDelayMs later): the baseline it merges against is the one
+        // the old primary last confirmed, if this copy is configured the same way.
+        announceSyncCredentials();
+        // Always the handoff restore, never autostart: a paused or interrupted session
+        // handed over stays exactly as it was left.
+        resumeCheckpoint(plan.resume);
+        // Whatever was clicked while the promotion was pending, now on the real state.
+        var queued = hubQueued;
+        hubQueued = [];
+        queued.forEach(function(command) {
+            runCommand(command.name, command.args);
+        });
+        publishShared({
+            "history": plasmoid.configuration.session_history,
+            "tasks": plasmoid.configuration.task_list,
+            "taskLabel": plasmoid.configuration.task_label
+        });
+        publishView();
+        reportJoinWarning();
+    }
+
+    // Writes the mode and session count a valid, in-progress checkpoint was saved under into
+    // this copy's configuration, where they differ, so the session restored next means what
+    // it meant when it was saved: state 2 stays the long break of a one-session cycle, a
+    // flow stays a flow. See FocusHub.checkpointPlan() for the rule, including why nothing
+    // is adopted for a stale checkpoint or an untouched first session. view is the shared
+    // view at a promotion and null at a cold start. Returns the plan.
+    //
+    // Only ever followed by a restore: nothing here stops, starts or autostarts anything.
+    function adoptCheckpointSettings(view, checkpoint) {
+        var plan = FocusHub.checkpointPlan(view, checkpoint, {
+            "flowmodoro": plasmoid.configuration.flowmodoro_mode_enabled,
+            "sessions": plasmoid.configuration.number_of_sessions
+        }, Date.now(), bootId);
+        var wasAdopting = adoptingCheckpoint;
+        adoptingCheckpoint = true;
+        if (plan.adoptMode)
+            plasmoid.configuration.flowmodoro_mode_enabled = plan.flowmodoro;
+        if (plan.adoptSessions)
+            plasmoid.configuration.number_of_sessions = plan.sessions;
+        adoptingCheckpoint = wasAdopting;
+        return plan;
+    }
+
+    // Picks the shared session up from the checkpoint the way a plasmashell restart does:
+    // restoreSession() takes the inhibitor back for a running focus session and puts up the
+    // overlay for a running break, and fires no notification, no script and no autostart.
+    function resumeCheckpoint(resume) {
+        sessionReady = true;
+        // A clean, idle first session underneath, quietly - no stop script, nobody asked to
+        // stop - so that whatever the mirror last showed cannot outlive a checkpoint that is
+        // stale, unreadable or not worth resuming.
+        timer.stop();
+        stateVal = 1;
+        resetTime();
+        sessionBtnText = i18n("St&art");
+        sessionBtnIconSource = "media-playback-start";
+        Plasmoid.status = PlasmaCore.Types.PassiveStatus;
+        if (resume)
+            restoreSession();
+        syncBreakDialog();
+        // restoreSession() saves only a running session; this writes the rest, so the
+        // followers get a checkpoint from the new primary either way.
+        saveSession();
+    }
+
+    // --- history sync ---------------------------------------------------------------
+    //
+    // Finished sessions only, with one HTTPS endpoint, in the background. See
+    // lib/HistorySync.qml for the transport and lib/HistorySyncLogic.js for the policy. Never
+    // the running session, the task list or the settings.
+    //
+    // Exactly one copy syncs: the primary, the one copy that writes history, and only once
+    // its deferred startup has run - restored or claimed by a click, which is what
+    // sessionReady marks - so no request is made on plasmashell's startup path (#59). A
+    // follower that is promoted becomes the owner when takeOver() clears hubFollower; the
+    // copy that went shuts its sync down in Component.onDestruction, and anything it still
+    // had in flight is ignored when it answers. The endpoint and token are the owning copy's
+    // own settings; blank or invalid ones leave sync off.
+    readonly property bool historySyncOwner: !hubFollower && hubId >= 0 && startupDone && sessionReady
+
+    // Properties of their own so the handlers below see changes only, never the values they
+    // were constructed with - and only after construction (constructed) counts as a change.
+    property string historySyncToken: plasmoid.configuration.history_sync_token
+    property string historySyncUrl: plasmoid.configuration.history_sync_url
+
+    // The baseline is the last history this copy and that server agreed on. Another token
+    // may be another account on the same URL, whose history this baseline says nothing
+    // about; merging against it could take a rename that never happened there for one that
+    // did. So it goes with the token. (A different URL is handled by the baseline recording
+    // the URL it belongs to; the token itself is never stored twice.)
+    onHistorySyncTokenChanged: {
+        if (!constructed)
+            return;
+        if (plasmoid.configuration.history_sync_base !== "")
+            plasmoid.configuration.history_sync_base = "";
+        announceSyncCredentials();
+    }
+    onHistorySyncUrlChanged: {
+        if (constructed)
+            announceSyncCredentials();
+    }
+
+    // The baseline is mirrored between copies configured for the same sync, so whichever
+    // owns sync next merges against the last one confirmed - see "the history sync
+    // baseline" in FocusHub.js for why, and for why a copy configured otherwise is never
+    // touched. This tells the hub this copy's settings: the primary's become the record's,
+    // a follower offers its own baseline, and then each takes the shared one if it matches.
+    function announceSyncCredentials() {
+        if (hubId < 0)
+            return;
+        if (!hubFollower)
+            FocusHub.setSyncCredentials(hubId, historySyncUrl, historySyncToken,
+                                        plasmoid.configuration.history_sync_base);
+        adoptSyncBase();
+    }
+
+    // Stores the shared baseline when it is for this copy's endpoint and token. Plain
+    // configuration write: nothing is published from here, so only the primary's sync
+    // ever confirms a baseline (FocusHub.publishSyncBase(), in writeBase below).
+    function adoptSyncBase() {
+        if (hubId < 0)
+            return;
+        var next = FocusHub.claimSyncBase(hubId, historySyncUrl, historySyncToken,
+                                          plasmoid.configuration.history_sync_base);
+        if (next !== null && next !== "" && plasmoid.configuration.history_sync_base !== next)
+            plasmoid.configuration.history_sync_base = next;
+    }
+
+    // --- a conflicting join ----------------------------------------------------------
+    //
+    // When this copy joined, some of its own history could not be merged into the shared
+    // record (FocusHub.joinHistory(): a moment the two disagree about, or a history that
+    // could not be read). The shared record wins - that is what every copy and the sync
+    // see - but this copy's own sessions must not quietly go with it, so before its
+    // configuration is given the shared history, the raw value it had is appended to
+    // history_sync_join_backup without replacing any earlier snapshot. The user
+    // is told once, generically, when startup is over.
+    property bool pendingJoinWarning: false
+
+    function preserveJoinedHistory() {
+        var result = FocusHub.appendJoinBackup(plasmoid.configuration.history_sync_join_backup,
+                                              plasmoid.configuration.session_history, Date.now());
+        if (result.archive !== null)
+            plasmoid.configuration.history_sync_join_backup = result.archive;
+        pendingJoinWarning = true;
+    }
+
+    function reportJoinWarning() {
+        if (!pendingJoinWarning)
+            return;
+        pendingJoinWarning = false;
+        notificationManager.notify(i18n("Some finished sessions in this widget conflicted with the shared history. The shared history is shown; this widget's own copy was saved as a backup."));
+    }
+
+    // Every change to the shared history bumps historyRevision, recorded here, received
+    // from the hub, or committed by the sync itself (which it recognises and ignores). A
+    // pass later, so the hub's copy - what the sync reads - is current whichever path made
+    // the change, and a burst of changes is one call.
+    onHistoryRevisionChanged: Qt.callLater(historySync.localChanged)
+
+    // The network side: a packaged Python helper given the request through a private 0700
+    // spool, never on a command line and never through XMLHttpRequest, which follows
+    // redirects with the token attached. See lib/HistorySyncTransport.qml. Idle until the
+    // owner below makes a request.
+    HistorySyncTransport {
+        id: historySyncTransport
+
+        exec: function(cmd, callback) {
+            root.executable.exec(cmd, callback);
+        }
+        stopExec: function(cmd) {
+            root.executable.stopExec(cmd);
+        }
+    }
+
+    HistorySync {
+        id: historySync
+
+        endpoint: root.historySyncUrl
+        token: root.historySyncToken
+        owner: root.historySyncOwner
+        transport: historySyncTransport
+        // Through the hub, so a merged result reaches every copy at once and a read always
+        // sees what the primary last recorded. replaceHistory() is the hub's "already
+        // merged against snapshot().history" write; the sync re-reads before committing.
+        readHistory: function() {
+            return FocusHub.snapshot().history;
+        }
+        // The sync already drops any answer that arrives after it stopped owning; these
+        // refuse once more on their own, so nothing is ever written by a copy that is not
+        // the owner at that moment.
+        commitHistory: function(json) {
+            if (!root.historySyncOwner || !FocusHub.isPrimary(root.hubId))
+                return false;
+            return FocusHub.replaceHistory(json);
+        }
+        readBase: function() {
+            return plasmoid.configuration.history_sync_base;
+        }
+        // Confirmed by the server just now, under the sync's current endpoint and token
+        // (a change to either restarts it, and drops anything in flight): stored here and
+        // handed to every copy configured the same way, so whichever owns sync next starts
+        // from it rather than from an older one of its own.
+        writeBase: function(value) {
+            if (!root.historySyncOwner)
+                return;
+            if (plasmoid.configuration.history_sync_base !== value)
+                plasmoid.configuration.history_sync_base = value;
+            FocusHub.publishSyncBase(root.hubId, historySync.endpoint, historySync.token, value);
+        }
     }
 
     NotificationManager {
@@ -1174,7 +1800,8 @@ PlasmoidItem {
 
         interval: TimerLogic.overrunReminderMs(plasmoid.configuration.break_overrun_repeat_seconds)
         repeat: true
-        running: root.breakOvertime && plasmoid.configuration.break_overrun_repeat_enabled
+        // The primary's alone: a follower mirrors the overrun but must not sound it twice.
+        running: !root.hubFollower && root.breakOvertime && plasmoid.configuration.break_overrun_repeat_enabled
         onTriggered: root.playSound(root.soundFor(true, true))
     }
 
@@ -1266,7 +1893,11 @@ PlasmoidItem {
     // created while plasmashell was still starting, hidden and waiting. That is a poor trade
     // at the best of times and a plausible cause of the shell crashing at login on Fedora 44
     // when a session was restored mid-startup (gitlab #59).
-    readonly property bool breakOverlayWanted: plasmoid.configuration.show_fullscreen_break
+    //
+    // The primary's alone, too: its set already covers every screen, and a follower's would
+    // be a second overlay stacked on each.
+    readonly property bool breakOverlayWanted: !hubFollower
+                                               && plasmoid.configuration.show_fullscreen_break
                                                && isBreak()
                                                && timer.running
 
@@ -1357,8 +1988,8 @@ PlasmoidItem {
         // countdown while running, rather than both at once. Everything below reads
         // wantIcon/wantTime so the two settings resolve in one place.
         readonly property bool swapWhenRunning: plasmoid.configuration.swap_icon_for_time && showIcon
-        readonly property bool wantIcon: showIcon && !(swapWhenRunning && timer.running)
-        readonly property bool wantTime: swapWhenRunning ? timer.running : showTime
+        readonly property bool wantIcon: showIcon && !(swapWhenRunning && root.timerRunning)
+        readonly property bool wantTime: swapWhenRunning ? root.timerRunning : showTime
 
         property int baseIconSize: Math.min(Kirigami.Units.iconSizes.large, isVertical ? root.width : root.height)
         property int baseHorizontalFontSize: Math.floor(Math.min(Kirigami.Units.iconSizes.large, root.height) * 0.6)
@@ -1471,7 +2102,7 @@ PlasmoidItem {
                 Layout.preferredHeight: baseIconSize
 
                 style: plasmoid.configuration.panel_icon_style
-                running: timer.running
+                running: root.timerRunning
                 paused: root.sessionPaused
                 progress: progressFraction()
                 indeterminate: progressIndeterminate
@@ -1520,7 +2151,7 @@ PlasmoidItem {
             visible: !wantTime && wantIcon
 
             style: plasmoid.configuration.panel_icon_style
-            running: timer.running
+            running: root.timerRunning
             paused: root.sessionPaused
             progress: progressFraction()
             indeterminate: progressIndeterminate
@@ -1540,8 +2171,14 @@ PlasmoidItem {
         // last time cannot load the page while the applet is still collapsed.
         readonly property bool statsTabOpen: root.expanded && !root.focusMode && tabBar.currentIndex === 2
 
-        onStatsTabOpenChanged: if (statsTabOpen)
-            statsRequested = true
+        // Opening the stats is also when other machines' sessions are wanted, so history
+        // sync is asked for a fresh read (rate-limited, and never during a backoff).
+        onStatsTabOpenChanged: {
+            if (statsTabOpen) {
+                statsRequested = true;
+                historySync.refresh();
+            }
+        }
 
         Layout.minimumWidth: Kirigami.Units.gridUnit * 16
         Layout.maximumWidth: Kirigami.Units.gridUnit * 24

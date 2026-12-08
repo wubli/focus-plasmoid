@@ -1,0 +1,20 @@
+{
+  "name": "fokus-sync-worker",
+  "private": true,
+  "description": "Private single-user history sync endpoint for the Fokus plasmoid (Cloudflare Worker + SQLite Durable Object).",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "types": "wrangler types",
+    "typecheck": "wrangler types && tsc --noEmit -p . && tsc --noEmit -p test",
+    "test": "wrangler types && vitest run",
+    "dev": "wrangler dev --local-protocol https",
+    "check:deploy": "wrangler deploy --dry-run --outdir .wrangler/dry-run"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.4",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.171.1"
+  }
+}

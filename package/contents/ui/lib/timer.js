@@ -118,7 +118,7 @@ function segmentSeconds(elapsed, segmentStart) {
 var SESSION_STALE_AFTER_MS = 60 * 60 * 1000;
 
 function serializeSession(state) {
-    return JSON.stringify({
+    var out = {
         "stateVal": state.stateVal,
         "initialSeconds": state.initialSeconds,
         "running": state.running === true,
@@ -135,7 +135,22 @@ function serializeSession(state) {
         // Which boot wrote this. Empty when the id could not be read, which only costs
         // the reboot test, not the session.
         "bootId": state.bootId || ""
-    });
+    };
+    // The settings the session was running under. stateVal means nothing without them:
+    // state 2 is the long break of a one-session cycle and a short break of a four-session
+    // one, and a countdown is a pomodoro or a flow's break. Whoever restores the session -
+    // the same widget after a restart, or another copy that takes over from it - may have
+    // different settings of its own, so the checkpoint carries these. Optional: written
+    // only when given, and a checkpoint saved before they existed is read without them.
+    if (typeof state.flowmodoro === "boolean")
+        out.flowmodoro = state.flowmodoro;
+    if (isSessionCount(state.sessions))
+        out.sessions = state.sessions;
+    return JSON.stringify(out);
+}
+
+function isSessionCount(value) {
+    return typeof value === "number" && value >= 1 && Math.floor(value) === value;
 }
 
 function parseSession(json) {
@@ -146,6 +161,12 @@ function parseSession(json) {
         // A hand-edited or half-written value must not resurrect a broken session.
         if (!parsed || typeof parsed.stateVal !== "number" || typeof parsed.initialSeconds !== "number")
             return null;
+        // The optional settings are dropped rather than trusted when malformed, so a
+        // hand-edited value reads as a checkpoint that predates them.
+        if (parsed.flowmodoro !== undefined && typeof parsed.flowmodoro !== "boolean")
+            delete parsed.flowmodoro;
+        if (parsed.sessions !== undefined && !isSessionCount(parsed.sessions))
+            delete parsed.sessions;
         return parsed;
     } catch (e) {
         return null;
@@ -288,6 +309,89 @@ function appendHistory(json, entry, now) {
     var entries = pruneHistory(parseHistory(json), now);
     entries.push(entry);
     return JSON.stringify(entries);
+}
+
+// What makes two history entries the same entry: every field makeEntry() writes. The
+// timestamp alone is not enough - a task switch records a segment and the session's
+// remainder can land in the same millisecond - and neither is anything shorter than all
+// six, since two genuinely different sessions may share any five of them.
+function historyEntryKey(entry) {
+    return JSON.stringify([entry.kind, entry.day, entry.at, entry.planned, entry.actual, entry.task]);
+}
+
+// Folds two histories into one, for migrating the separate per-instance histories that
+// two copies of the widget kept on the same machine into a single shared one.
+//
+// The two are usually not disjoint: both may have started from the same copied value, so
+// an entry present in both is one session recorded once and copied, not two sessions. An
+// exact copy - all six fields equal, see historyEntryKey() - is therefore kept once. But
+// two identical entries within ONE history are two real records (the same short focus
+// session filed twice in a minute is possible), so the count kept for each entry is the
+// larger of the two sides' counts rather than one: merging [a, a] with [a] gives [a, a],
+// not [a] and not [a, a, a]. That is also what makes merging idempotent - merging the
+// result with either input again changes nothing.
+//
+// This is NOT a conflict resolver between hosts. History has no stable entry ID, so the
+// same session renamed to different tasks on two sides is two entries here and stays two;
+// telling that apart from two real sessions is not possible from the data.
+//
+// Either side may be corrupt or empty and is then read as parseHistory() reads it, as an
+// empty history. Entries that are not objects, or have no numeric timestamp, are dropped,
+// as is anything older than the usual HISTORY_DAYS retention measured from now.
+//
+// The result is ordered by finish time. Ties are broken by the entry's key, so the order
+// does not depend on which history was passed first, and only then by input position
+// (left before right), so the comparator is total and the result is deterministic
+// whatever sort algorithm the JS engine uses.
+function mergeHistory(leftJson, rightJson, now) {
+    var sides = [leftJson, rightJson];
+    var countsBySide = [{}, {}];
+    var candidates = [];
+    for (var s = 0; s < sides.length; s++) {
+        var raw = parseHistory(sides[s]);
+        var objects = [];
+        for (var i = 0; i < raw.length; i++) {
+            // pruneHistory() reads .at off every entry, so a null in a hand-edited value
+            // would throw there; drop it first.
+            if (raw[i] !== null && typeof raw[i] === "object")
+                objects.push(raw[i]);
+        }
+        var kept = pruneHistory(objects, now);
+        for (var k = 0; k < kept.length; k++) {
+            var key = historyEntryKey(kept[k]);
+            countsBySide[s][key] = (countsBySide[s][key] || 0) + 1;
+            candidates.push({ "entry": kept[k], "key": key, "side": s, "index": k });
+        }
+    }
+
+    // Keep each key up to the larger side's count. Left's copies are taken first, so
+    // when the two sides agree on the count the kept objects are left's.
+    var taken = {};
+    var merged = [];
+    for (var c = 0; c < candidates.length; c++) {
+        var cand = candidates[c];
+        var limit = Math.max(countsBySide[0][cand.key] || 0, countsBySide[1][cand.key] || 0);
+        var already = taken[cand.key] || 0;
+        if (already >= limit)
+            continue;
+        taken[cand.key] = already + 1;
+        merged.push(cand);
+    }
+
+    merged.sort(function(a, b) {
+        if (a.entry.at !== b.entry.at)
+            return a.entry.at - b.entry.at;
+        if (a.key !== b.key)
+            return a.key < b.key ? -1 : 1;
+        if (a.side !== b.side)
+            return a.side - b.side;
+        return a.index - b.index;
+    });
+
+    var out = [];
+    for (var m = 0; m < merged.length; m++)
+        out.push(merged[m].entry);
+    return JSON.stringify(out);
 }
 
 // Which history kinds count as focus. A flowmodoro flow is focus - it is the whole

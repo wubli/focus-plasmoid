@@ -12,15 +12,18 @@ PACKAGE_FILES = $(shell find package -type f)
 # plasmashell, so those two categories are pure noise here.
 QMLLINT_FLAGS = --unqualified disable --missing-property disable
 
-.PHONY: check lint test audit install upgrade uninstall package clean
+.PHONY: check lint test test-sync-transport audit install upgrade uninstall package clean
 
-check: lint audit test
+check: lint audit test test-sync-transport
 
 lint:
 	$(QMLLINT) $(QMLLINT_FLAGS) $(QML_SOURCES)
 
 test:
 	QT_QPA_PLATFORM=offscreen $(QMLTESTRUNNER) -input tests
+
+test-sync-transport:
+	python3 -I tests/test_history_sync_transport.py
 
 # Checks the config keys, the settings pages and the applet agree. qmllint cannot: a cfg_
 # alias for a key that does not exist is valid QML, and plasmoid.configuration is an

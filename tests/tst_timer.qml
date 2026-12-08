@@ -317,4 +317,132 @@ TestCase {
         // A clock correction backwards is not a gap.
         verify(!TimerLogic.isTimeGap(-3600 * 1000));
     }
+
+    // --- mergeHistory ---------------------------------------------------------
+    //
+    // A fixed reference point, so nothing here depends on the wall clock.
+    function mergeNow() {
+        return new Date(2026, 6, 28, 12, 0, 0);
+    }
+
+    function minutesAgo(n) {
+        return new Date(mergeNow().getTime() - n * 60 * 1000);
+    }
+
+    function entry(kind, actual, date, task) {
+        return TimerLogic.makeEntry(kind, 1500, actual, date, task);
+    }
+
+    function merged(left, right) {
+        return TimerLogic.parseHistory(TimerLogic.mergeHistory(
+            JSON.stringify(left), JSON.stringify(right), mergeNow()));
+    }
+
+    function test_mergeHistory_disjointKeepsBothInOrder() {
+        var a = entry("focus", 1500, minutesAgo(90), "writing");
+        var b = entry("shortBreak", 300, minutesAgo(60), "");
+        var c = entry("focus", 1500, minutesAgo(30), "email");
+        var out = merged([a, c], [b]);
+        compare(out.length, 3);
+        compare(out[0], a);
+        compare(out[1], b);
+        compare(out[2], c);
+    }
+
+    function test_mergeHistory_sharedCopyKeptOnce() {
+        // Both instances started from the same copied history: one session, not two.
+        var shared = entry("focus", 1500, minutesAgo(90), "writing");
+        var leftOnly = entry("focus", 1200, minutesAgo(60), "writing");
+        var rightOnly = entry("focus", 900, minutesAgo(30), "email");
+        var out = merged([shared, leftOnly], [shared, rightOnly]);
+        compare(out.length, 3);
+        compare(out[0], shared);
+        compare(out[1], leftOnly);
+        compare(out[2], rightOnly);
+    }
+
+    function test_mergeHistory_identityIsAllSixFields() {
+        // Same finish time, but each differs from the base in exactly one other field,
+        // so none of them is a copy of another.
+        var at = minutesAgo(30);
+        var base = TimerLogic.makeEntry("focus", 1500, 1500, at, "writing");
+        var otherKind = TimerLogic.makeEntry("flow", 1500, 1500, at, "writing");
+        var otherPlanned = TimerLogic.makeEntry("focus", 3000, 1500, at, "writing");
+        var otherActual = TimerLogic.makeEntry("focus", 1500, 1400, at, "writing");
+        var otherTask = TimerLogic.makeEntry("focus", 1500, 1500, at, "email");
+        var otherDay = JSON.parse(JSON.stringify(base));
+        otherDay.day = "2026-07-27";
+        var out = merged([base, otherKind, otherPlanned], [base, otherActual, otherTask, otherDay]);
+        compare(out.length, 6);
+        for (var i = 0; i < out.length; i++)
+            compare(out[i].at, at.getTime());
+    }
+
+    function test_mergeHistory_keepsGreatestMultiplicity() {
+        // Two identical records within one history are two real records.
+        var a = entry("focus", 600, minutesAgo(30), "");
+        compare(merged([a, a], [a]).length, 2);
+        compare(merged([a], [a, a]).length, 2);
+        compare(merged([a, a], [a, a]).length, 2);
+        compare(merged([a, a, a], []).length, 3);
+    }
+
+    function test_mergeHistory_orderIndependentOnTies() {
+        var at = minutesAgo(30);
+        var x = TimerLogic.makeEntry("focus", 1500, 900, at, "beta");
+        var y = TimerLogic.makeEntry("focus", 1500, 600, at, "alpha");
+        var z = entry("focus", 1500, minutesAgo(10), "");
+        var ab = TimerLogic.mergeHistory(JSON.stringify([x, z]), JSON.stringify([y]), mergeNow());
+        var ba = TimerLogic.mergeHistory(JSON.stringify([y]), JSON.stringify([x, z]), mergeNow());
+        compare(ab, ba);
+        compare(TimerLogic.parseHistory(ab).length, 3);
+    }
+
+    function test_mergeHistory_invalidInputReadsAsEmpty_data() {
+        return [
+            { tag: "empty string", json: "" },
+            { tag: "undefined", json: undefined },
+            { tag: "truncated json", json: '[{"kind":"foc' },
+            { tag: "not json at all", json: "nonsense" },
+            { tag: "object not array", json: '{"kind":"focus"}' }
+        ];
+    }
+
+    function test_mergeHistory_invalidInputReadsAsEmpty(data) {
+        var a = entry("focus", 1500, minutesAgo(30), "writing");
+        var good = JSON.stringify([a]);
+        compare(TimerLogic.parseHistory(TimerLogic.mergeHistory(data.json, good, mergeNow())), [a]);
+        compare(TimerLogic.parseHistory(TimerLogic.mergeHistory(good, data.json, mergeNow())), [a]);
+        compare(TimerLogic.mergeHistory(data.json, data.json, mergeNow()), "[]");
+    }
+
+    function test_mergeHistory_dropsInvalidEntries() {
+        var a = entry("focus", 1500, minutesAgo(30), "writing");
+        // A null would throw in pruneHistory(); an entry with no timestamp cannot be placed.
+        var left = '[null, 7, "x", {"kind":"focus"}, ' + JSON.stringify(a) + ']';
+        var out = TimerLogic.parseHistory(TimerLogic.mergeHistory(left, "[null]", mergeNow()));
+        compare(out, [a]);
+    }
+
+    function test_mergeHistory_appliesRetention() {
+        var old = entry("focus", 1500, new Date(mergeNow().getTime() - 40 * 24 * 60 * 60 * 1000), "");
+        var recent = entry("focus", 1500, new Date(mergeNow().getTime() - 5 * 24 * 60 * 60 * 1000), "");
+        var out = merged([old, recent], [old]);
+        compare(out, [recent]);
+    }
+
+    function test_mergeHistory_isIdempotent() {
+        var shared = entry("focus", 1500, minutesAgo(90), "writing");
+        var dup = entry("focus", 300, minutesAgo(70), "");
+        var left = JSON.stringify([shared, dup, dup, entry("focus", 1200, minutesAgo(60), "writing")]);
+        var right = JSON.stringify([entry("shortBreak", 300, minutesAgo(40), ""), shared, dup]);
+        var once = TimerLogic.mergeHistory(left, right, mergeNow());
+        compare(TimerLogic.parseHistory(once).length, 5);
+        // Merging the result with either input, or with itself, changes nothing.
+        compare(TimerLogic.mergeHistory(once, left, mergeNow()), once);
+        compare(TimerLogic.mergeHistory(right, once, mergeNow()), once);
+        compare(TimerLogic.mergeHistory(once, once, mergeNow()), once);
+        // A history merged with itself is just itself, in order.
+        compare(TimerLogic.mergeHistory(left, left, mergeNow()), TimerLogic.mergeHistory(left, "", mergeNow()));
+    }
 }

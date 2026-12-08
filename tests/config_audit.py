@@ -26,7 +26,7 @@ MAIN_XML = ROOT / "package/contents/config/main.xml"
 UI = ROOT / "package/contents/ui"
 
 # Keys the applet manages itself rather than exposing: state it writes and reads back.
-INTERNAL = {"session_state", "session_history", "task_list", "task_label"}
+INTERNAL = {"session_state", "session_history", "task_list", "task_label", "history_sync_base", "history_sync_join_backup"}
 
 
 def read(path):

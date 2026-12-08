@@ -279,4 +279,66 @@ TestCase {
         }));
         verify(TimerLogic.sessionIsStale(oldSave, now, ""));
     }
+
+    // --- the settings a checkpoint was running under -------------------------------------
+
+    function test_checkpoint_carriesModeAndSessionCount() {
+        var session = TimerLogic.parseSession(TimerLogic.serializeSession({
+            "stateVal": 2,
+            "initialSeconds": 900,
+            "running": true,
+            "deadline": now + 10 * minute,
+            "savedAt": now,
+            "flowmodoro": false,
+            "sessions": 1
+        }));
+        compare(session.flowmodoro, false);
+        compare(session.sessions, 1);
+        // State 2 of a one-session cycle is the long break - which is why the count travels.
+        compare(TimerLogic.sessionKind(session.stateVal, session.sessions, session.flowmodoro), "longBreak");
+    }
+
+    function test_checkpoint_withoutSettings_keepsTheLegacyShape() {
+        var json = TimerLogic.serializeSession({ "stateVal": 1, "initialSeconds": 1500, "savedAt": now });
+        var raw = JSON.parse(json);
+        verify(!raw.hasOwnProperty("flowmodoro"));
+        verify(!raw.hasOwnProperty("sessions"));
+        var session = TimerLogic.parseSession(json);
+        compare(session.flowmodoro, undefined);
+        compare(session.sessions, undefined);
+    }
+
+    function test_legacyCheckpoint_stillParses() {
+        // Written by 3.2.1, before the settings were stored.
+        var legacy = '{"stateVal":3,"initialSeconds":1500,"running":true,"breakOvertime":false,'
+                   + '"countingUp":false,"deadline":' + (now + minute) + ',"remainingMs":0,"startedAt":0,'
+                   + '"taskSegmentStart":0,"savedAt":' + now + ',"bootId":"b"}';
+        var session = TimerLogic.parseSession(legacy);
+        compare(session.stateVal, 3);
+        compare(session.flowmodoro, undefined);
+        compare(session.sessions, undefined);
+        compare(TimerLogic.restoredCounterMs(session, now), minute);
+    }
+
+    function test_malformedSettings_areDropped_notTrusted_data() {
+        return [
+            { tag: "mode as string", extra: '"flowmodoro":"true","sessions":4', mode: undefined, sessions: 4 },
+            { tag: "zero sessions", extra: '"flowmodoro":true,"sessions":0', mode: true, sessions: undefined },
+            { tag: "fractional sessions", extra: '"sessions":2.5', mode: undefined, sessions: undefined },
+            { tag: "sessions as string", extra: '"sessions":"4"', mode: undefined, sessions: undefined }
+        ];
+    }
+
+    function test_malformedSettings_areDropped_notTrusted(data) {
+        var session = TimerLogic.parseSession('{"stateVal":1,"initialSeconds":1500,' + data.extra + '}');
+        verify(session !== null);
+        compare(session.flowmodoro, data.mode);
+        compare(session.sessions, data.sessions);
+    }
+
+    function test_serialize_ignoresInvalidSettings() {
+        var raw = JSON.parse(TimerLogic.serializeSession({ "stateVal": 1, "initialSeconds": 1, "flowmodoro": 1, "sessions": -2 }));
+        verify(!raw.hasOwnProperty("flowmodoro"));
+        verify(!raw.hasOwnProperty("sessions"));
+    }
 }
